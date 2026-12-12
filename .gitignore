@@ -1,0 +1,16 @@
+# macOS
+.DS_Store
+
+# Python
+services/ingestor/.venv/
+__pycache__/
+*.pyc
+
+# Node / Next.js
+apps/web/node_modules/
+apps/web/.next/
+apps/web/out/
+
+# Environment files
+.env
+.env.local
