@@ -2,6 +2,7 @@ import asyncio
 import json
 import re
 import urllib.parse
+from collections import Counter
 from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 import httpx
@@ -15,47 +16,45 @@ HEADERS = {
     "Referer": "https://cdn.ime.co.ir/",
 }
 
-# Canonical 100% English tickers for Iranian Gold ETFs
-# Maps Persian symbol/keywords -> clean English ticker
-ETF_FA_TO_EN = {
+# Verified exact official English names (shown in the right-side Inspector panel)
+EXACT_FUND_NAMES_EN: Dict[str, str] = {
+    "TALA": "Lotus Parsian Gold ETF",
+    "KAHROBA": "Kahroba Gold ETF (Charisma)",
+    "DERAKHSHAN": "Derakhshan Aban Gold ETF",
+    "ZARGAR": "Zargar Karamad Gold ETF",
+    "JAVAHER": "Javaher Denay Zagros Gold ETF",
+    "GOLD_BAR": "IME Gold Bar Deposit Certificate (+995)",
+    "GOLD_COIN": "IME Gold Coin Deposit Certificate",
+    "ZAR": "Zarafshan Omid Iranian Gold ETF",
+    "AYAR": "Ayar Mofid Gold ETF",
+    "MESGHAL": "Mesghal Agah Gold ETF",
+    "GANJ": "Ganj Kardan Gold ETF",
+    "GOHAR": "Gohar Kian Gold ETF",
+}
+
+# Exact Persian spot symbol -> English ticker (matched on exact symbol only, no substring collisions)
+EXACT_SYMBOL_TO_EN: Dict[str, str] = {
     "طلا": "TALA",
-    "پارسیان": "TALA",
-    "لوتوس": "TALA",
-    "عیار": "AYAR",
-    "مفید": "AYAR",
     "کهربا": "KAHROBA",
-    "کاریزما": "KAHROBA",
-    "مثقال": "MESGHAL",
-    "آگاه": "MESGHAL",
-    "گنج": "GANJ",
-    "کاردان": "GANJ",
-    "گوهر": "GOHAR",
-    "کیان": "GOHAR",
-    "تابش": "TABESH",
-    "تابان": "TABESH",
-    "زر": "ZAR",
-    "امید ثروت": "ZAR",
-    "آلتون": "ALTON",
-    "آسمان": "ALTON",
-    "ناب": "NAB",
-    "نهایت نگر": "NAB",
-    "زرفام": "ZARFAM",
-    "آشنا": "ZARFAM",
+    "درخشان": "DERAKHSHAN",
+    "زرگر": "ZARGAR",
     "جواهر": "JAVAHER",
-    "دنای زاگرس": "JAVAHER",
+    "عیار": "AYAR",
+    "مثقال": "MESGHAL",
+    "گنج": "GANJ",
+    "گوهر": "GOHAR",
+    "تابش": "TABESH",
+    "زر": "ZAR",
+    "آلتون": "ALTON",
+    "ناب": "NAB",
+    "زرفام": "ZARFAM",
     "آتش": "ATASH",
-    "فیروزه": "ATASH",
     "زروان": "ZARVAN",
-    "ویستا": "ZARVAN",
     "درنا": "DORNA",
     "نفیس": "NAFIS",
-    "صبا": "NAFIS",
     "گلدا": "GOLDA",
-    "پاداش": "GOLDA",
     "جام": "JAAM",
-    "فارابی": "JAAM",
     "رز": "ROZ",
-    "ترنج": "ROZ",
     "زمرد": "ZOMOROD",
     "قیراط": "GHIRAT",
     "لیان": "LIAN",
@@ -65,40 +64,80 @@ ETF_FA_TO_EN = {
     "زیتون": "ZEYTOON",
     "آوا": "AVA_GOLD",
     "دینار": "DINAR",
-    "سکه": "GOLD_COIN",
-    "شمش": "GOLD_BAR",
 }
 
-# Maps IME Option ContractCode prefixes -> (assetClass, English underlying)
+# Unambiguous Persian description keywords (bare "طلا" and bare "زر" are intentionally omitted)
+SPECIFIC_DESC_TO_EN: List[Tuple[str, str]] = [
+    ("درخشان آبان", "DERAKHSHAN"),
+    ("درخشان", "DERAKHSHAN"),
+    ("زرگر کارآمد", "ZARGAR"),
+    ("زرگر", "ZARGAR"),
+    ("کهربا", "KAHROBA"),
+    ("کاریزما", "KAHROBA"),
+    ("دنای زاگرس", "JAVAHER"),
+    ("جواهر", "JAVAHER"),
+    ("لوتوس", "TALA"),
+    ("پارسیان", "TALA"),
+    ("زرافشان", "ZAR"),
+    ("امید ثروت", "ZAR"),
+    ("عیار", "AYAR"),
+    ("مفید", "AYAR"),
+    ("مثقال", "MESGHAL"),
+    ("آگاه", "MESGHAL"),
+    ("گنج", "GANJ"),
+    ("کیمیا زرین", "GANJ"),
+    ("کاردان", "GANJ"),
+    ("گوهر", "GOHAR"),
+    ("کیان", "GOHAR"),
+    ("تابش", "TABESH"),
+    ("تابان", "TABESH"),
+    ("آلتون", "ALTON"),
+    ("آسمان", "ALTON"),
+    ("ناب", "NAB"),
+    ("نهایت نگر", "NAB"),
+    ("زرفام", "ZARFAM"),
+    ("آشنا", "ZARFAM"),
+    ("آتش", "ATASH"),
+    ("فیروزه", "ATASH"),
+    ("زروان", "ZARVAN"),
+    ("ویستا", "ZARVAN"),
+    ("درنا", "DORNA"),
+    ("نفیس", "NAFIS"),
+    ("صبا", "NAFIS"),
+    ("گلدا", "GOLDA"),
+    ("پاداش", "GOLDA"),
+    ("جام طلا", "JAAM"),
+    ("فارابی", "JAAM"),
+    ("رز ترنج", "ROZ"),
+    ("ترنج", "ROZ"),
+    ("زمرد", "ZOMOROD"),
+    ("قیراط", "GHIRAT"),
+    ("لیان", "LIAN"),
+    ("شمس", "SHAMS"),
+    ("یگانه", "YEGANEH"),
+    ("طلیعه", "TALIEH"),
+    ("زیتون", "ZEYTOON"),
+    ("دینار", "DINAR"),
+]
+
+# ONLY verified IME option contract code prefixes (all guessed prefixes removed)
 CODE_PREFIX_MAP: Dict[str, Tuple[str, str]] = {
-    "GC": ("COIN", "GOLD_COIN"),
-    "CO": ("COIN", "GOLD_COIN"),
-    "GB": ("COIN", "GOLD_BAR"),
-    "TL": ("ETF", "TALA"),
-    "AY": ("ETF", "AYAR"),
-    "KH": ("ETF", "KAHROBA"),
-    "MS": ("ETF", "MESGHAL"),
-    "GJ": ("ETF", "GANJ"),
-    "GH": ("ETF", "GOHAR"),
-    "TB": ("ETF", "TABESH"),
-    "ZR": ("ETF", "ZAR"),
-    "AL": ("ETF", "ALTON"),
-    "NB": ("ETF", "NAB"),
-    "ZF": ("ETF", "ZARFAM"),
-    "JV": ("ETF", "JAVAHER"),
-    "AT": ("ETF", "ATASH"),
-    "RN": ("ETF", "ZARVAN"),
-    "DR": ("ETF", "DORNA"),
-    "NF": ("ETF", "NAFIS"),
-    "GD": ("ETF", "GOLDA"),
-    "ZM": ("ETF", "ZOMOROD"),
-    "JM": ("ETF", "JAAM"),
-    "RZ": ("ETF", "ROZ"),
+    "TL": ("ETF", "TALA"),        # Lotus Parsian Gold ETF
+    "KA": ("ETF", "KAHROBA"),     # Kahroba Gold ETF (current)
+    "KB": ("ETF", "KAHROBA"),     # Kahroba Gold ETF (legacy series)
+    "DG": ("ETF", "DERAKHSHAN"),  # Derakhshan Aban Gold ETF
+    "ZR": ("ETF", "ZARGAR"),      # Zargar Karamad Gold ETF
+    "JZ": ("ETF", "JAVAHER"),     # Javaher Denay Zagros Gold ETF
+    "GB": ("COIN", "GOLD_BAR"),   # Gold Bar Deposit Certificate (+995)
 }
+
+# Verified non-gold prefixes (NQ = Firuzeh Silver ETF, SL = Silver Bar CD)
+NON_GOLD_PREFIXES = ("NQ", "SL")
 
 NON_GOLD_KEYWORDS = (
-    "نقره", "زعفران", "پسته", "مس", "فولاد", "میلگرد",
-    "سرب", "قیر", "سیمان", "ذرت", "گندم", "نفت", "پترو", "خودرو",
+    "نقره", "نقرابی", "کهکشان فیروزه", "زعفران", "پسته", "مس",
+    "فولاد", "میلگرد", "سرب", "قیر", "سیمان", "ذرت", "گندم",
+    "نفت", "پترو", "خودرو", "روی",
 )
 
 PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -117,6 +156,15 @@ def _norm_fa(text: str) -> str:
 def _ascii_only(text: str, fallback: str = "UNKNOWN") -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_\-./ ]+", "", text).strip()
     return cleaned if cleaned else fallback
+
+
+def _get_exact_fund_name(ua_symbol: str) -> str:
+    if ua_symbol in EXACT_FUND_NAMES_EN:
+        return EXACT_FUND_NAMES_EN[ua_symbol]
+    if ua_symbol.startswith("ETF_"):
+        code = ua_symbol.replace("ETF_", "")
+        return f"Unmapped IME Gold ETF (Prefix {code})"
+    return ua_symbol.replace("_", " ")
 
 
 def jalali_to_gregorian(jy: int, jm: int, jd: int) -> date:
@@ -163,7 +211,6 @@ def jalali_to_gregorian(jy: int, jm: int, jd: int) -> date:
 
 
 def _parse_expiry(jdate: str) -> Tuple[str, int]:
-    """Converts Jalali date (e.g. 1405/03/27) into Gregorian ISO string and calendar DTE."""
     try:
         parts = _norm_fa(jdate).split("/")
         if len(parts) != 3:
@@ -191,12 +238,16 @@ def _extract_strike(raw: dict, desc: str) -> float:
     return 0.0
 
 
-def _map_etf_name_to_en(text: str) -> Optional[str]:
-    t = _norm_fa(text)
-    if any(bad in t for bad in NON_GOLD_KEYWORDS):
+def _map_etf_name_to_en(symbol: str, desc: str = "") -> Optional[str]:
+    s = _norm_fa(symbol)
+    d = _norm_fa(desc)
+    combined = f"{s} {d}".strip()
+    if any(bad in combined for bad in NON_GOLD_KEYWORDS):
         return None
-    for fa_kw, en_sym in ETF_FA_TO_EN.items():
-        if fa_kw in t:
+    if s in EXACT_SYMBOL_TO_EN:
+        return EXACT_SYMBOL_TO_EN[s]
+    for fa_kw, en_sym in SPECIFIC_DESC_TO_EN:
+        if fa_kw in combined:
             return en_sym
     return None
 
@@ -210,28 +261,31 @@ def _classify_gold_option(raw: dict, desc: str) -> Optional[Tuple[str, str]]:
         or ""
     ).upper()
 
-    if any(bad in d for bad in NON_GOLD_KEYWORDS):
+    # 1. Exclude verified non-gold assets (silver ETF/bar, copper, etc.)
+    if code.startswith(NON_GOLD_PREFIXES) or any(bad in d for bad in NON_GOLD_KEYWORDS):
         return None
 
-    # 1. Exact contract code prefix match (most reliable)
+    # 2. Check verified IME contract prefixes FIRST
+    if code.startswith("CD1G0B"):
+        return ("COIN", "GOLD_BAR")
     prefix2 = code[:2]
     if prefix2 in CODE_PREFIX_MAP:
         return CODE_PREFIX_MAP[prefix2]
 
-    # 2. Gold Coin / Gold Bar description match
-    if "سکه" in d:
-        return ("COIN", "GOLD_COIN")
-    if "شمش طلا" in d or "شمش" in d:
-        return ("COIN", "GOLD_BAR")
-
-    # 3. Gold ETF description match
-    for fa_kw, en_sym in ETF_FA_TO_EN.items():
-        if fa_kw in ("سکه", "شمش"):
-            continue
+    # 3. Check specific Persian fund names BEFORE "سکه"/"شمش"
+    #    (avoids misclassifying funds like Kahroba whose full name contains "سکه طلا")
+    for fa_kw, en_sym in SPECIFIC_DESC_TO_EN:
         if fa_kw in d:
             return ("ETF", en_sym)
 
-    # 4. Fallback for any newly listed Gold ETF option so it is never dropped
+    # 4. Physical Gold CDs (only if description is not an ETF/fund)
+    if "صندوق" not in d:
+        if "شمش" in d:
+            return ("COIN", "GOLD_BAR")
+        if "سکه" in d:
+            return ("COIN", "GOLD_COIN")
+
+    # 5. Fallback so any newly listed IME gold ETF option stays visible for auditing
     if "طلا" in d or "صندوق" in d:
         tag = _ascii_only(prefix2, "GOLD")
         return ("ETF", f"ETF_{tag}")
@@ -268,26 +322,31 @@ class IMEStreamManager:
         self.connected: bool = False
         self.last_error: Optional[str] = None
         self.raw_option_sample: Optional[dict] = None
-        self._task: Optional[asyncio.Task] = None
+        self._stream_task: Optional[asyncio.Task] = None
+        self._preload_task: Optional[asyncio.Task] = None
 
     def start(self) -> None:
-        if self._task is None or self._task.done():
-            self._task = asyncio.create_task(self._run_forever())
+        if self._preload_task is None or self._preload_task.done():
+            self._preload_task = asyncio.create_task(self._preload_all_concurrent())
+        if self._stream_task is None or self._stream_task.done():
+            self._stream_task = asyncio.create_task(self._run_forever())
 
     async def stop(self) -> None:
-        if self._task and not self._task.done():
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        for task in (self._stream_task, self._preload_task):
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
     def _handle_sandoq(self, rows: List[dict]) -> None:
         for r in rows:
             if not isinstance(r, dict):
                 continue
-            raw_sym = str(r.get("Symbol") or r.get("Name") or r.get("ContractDescription") or "")
-            en_sym = _map_etf_name_to_en(raw_sym)
+            raw_sym = str(r.get("Symbol") or "")
+            raw_desc = str(r.get("Name") or r.get("ContractDescription") or "")
+            en_sym = _map_etf_name_to_en(raw_sym, raw_desc)
             price = _first_num(r, ["LastPrice", "FinalPrice", "DemandPrice1", "LastTradedPrice"])
             if en_sym and price > 0:
                 self.underlying_spots[en_sym] = price
@@ -296,15 +355,15 @@ class IMEStreamManager:
         for r in rows:
             if not isinstance(r, dict):
                 continue
-            code = str(r.get("ContractCode") or r.get("Symbol") or "")
+            code = str(r.get("ContractCode") or r.get("Symbol") or "").upper()
             desc = _norm_fa(str(r.get("ContractDescription") or r.get("Name") or ""))
             price = _first_num(r, ["LastTradedPrice", "LastSettlementPrice", "FinalPrice", "BidPrice1"])
             if price <= 0:
                 continue
-            if code == "GoldCoin" or "سکه" in desc:
+            if "GOLDCOIN" in code or "سکه" in desc:
                 csize = _first_num(r, ["ContractSize"], 1000.0)
                 self.underlying_spots["GOLD_COIN"] = price * csize if price < 50_000_000 else price
-            elif code == "GoldBar" or "شمش طلا" in desc:
+            elif "GOLDBAR" in code or "CD1G0B" in code or "شمش" in desc:
                 self.underlying_spots["GOLD_BAR"] = price
 
     def _handle_options(self, items: Any) -> None:
@@ -323,8 +382,13 @@ class IMEStreamManager:
                 continue
             if self.raw_option_sample is None:
                 self.raw_option_sample = r
-            r["_ingestedAt"] = now_iso
-            self.option_records[key] = r
+            prev = self.option_records.get(key, {})
+            merged = dict(prev)
+            for fk, fv in r.items():
+                if fv is not None and fv != "":
+                    merged[fk] = fv
+            merged["_ingestedAt"] = now_iso
+            self.option_records[key] = merged
             self.last_update_iso = now_iso
 
     def _dispatch_message(self, msg: dict) -> None:
@@ -341,50 +405,53 @@ class IMEStreamManager:
             elif method in ("updateOptionMarketsInfo", "updateOptionSingle"):
                 self._handle_options(payload)
 
-    async def _preload_snapshots(self, client: httpx.AsyncClient) -> None:
-        # Probe IME snapshot endpoints (sandoq = Gold ETFs, gavahi = Gold Coin/Bar CDs, option variants = Options)
+    async def _fetch_one_snapshot(
+        self, client: httpx.AsyncClient, param: str, handler
+    ) -> None:
+        try:
+            r = await client.get(SNAPSHOT_URL, params={"param": param}, timeout=8.0)
+            if r.status_code != 200:
+                self.preload_status[param] = f"HTTP {r.status_code}"
+                return
+            payload = r.json()
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            if isinstance(payload, dict):
+                for v in payload.values():
+                    if isinstance(v, list):
+                        payload = v
+                        break
+            if isinstance(payload, list) and len(payload) > 0:
+                handler(payload)
+                self.preload_status[param] = len(payload)
+            else:
+                self.preload_status[param] = 0
+        except Exception as e:
+            self.preload_status[param] = str(e)
+
+    async def _preload_all_concurrent(self) -> None:
         targets = [
             ("sandoq", self._handle_sandoq),
             ("gavahi", self._handle_cdc),
             ("option", self._handle_options),
-            ("options", self._handle_options),
-            ("ekhtiar", self._handle_options),
             ("option_sandoq", self._handle_options),
             ("option_gavahi", self._handle_options),
         ]
-        for param, handler in targets:
-            try:
-                r = await client.get(SNAPSHOT_URL, params={"param": param}, timeout=12.0)
-                if r.status_code != 200:
-                    self.preload_status[param] = f"HTTP {r.status_code}"
-                    continue
-                payload = r.json()
-                if isinstance(payload, str):
-                    payload = json.loads(payload)
-                if isinstance(payload, dict):
-                    for v in payload.values():
-                        if isinstance(v, list):
-                            payload = v
-                            break
-                if isinstance(payload, list) and len(payload) > 0:
-                    handler(payload)
-                    self.preload_status[param] = len(payload)
-                else:
-                    self.preload_status[param] = 0
-            except Exception as e:
-                self.preload_status[param] = str(e)
+        async with httpx.AsyncClient(headers=HEADERS) as client:
+            await asyncio.gather(
+                *(self._fetch_one_snapshot(client, p, h) for p, h in targets),
+                return_exceptions=True,
+            )
 
     async def _run_forever(self) -> None:
         cd = json.dumps([{"name": "marketshub"}])
         while True:
             try:
                 async with httpx.AsyncClient(headers=HEADERS, timeout=None) as client:
-                    await self._preload_snapshots(client)
-
                     neg_resp = await client.get(
                         f"{SIGNALR_BASE}/negotiate",
                         params={"clientProtocol": "2.1", "connectionData": cd},
-                        timeout=15.0,
+                        timeout=10.0,
                     )
                     neg_resp.raise_for_status()
                     token = neg_resp.json()["ConnectionToken"]
@@ -419,7 +486,7 @@ class IMEStreamManager:
             except Exception as e:
                 self.connected = False
                 self.last_error = str(e)
-                await asyncio.sleep(5)
+                await asyncio.sleep(3)
 
     def get_contracts(self) -> Tuple[List[OptionContractQuote], Dict[str, float]]:
         contracts: List[OptionContractQuote] = []
@@ -434,6 +501,7 @@ class IMEStreamManager:
             if not classified:
                 continue
             asset_class, ua_symbol = classified
+            fund_name = _get_exact_fund_name(ua_symbol)
             strike = _extract_strike(raw, base_desc)
             ingested_at = str(raw.get("_ingestedAt") or datetime.now(timezone.utc).isoformat())
 
@@ -457,7 +525,7 @@ class IMEStreamManager:
                 bids = _extract_book(raw, prefix, "Bid")
                 asks = _extract_book(raw, prefix, "Ask")
 
-                en_name = f"{ua_symbol} {side} {int(strike):,} ({exp_iso})"
+                en_name = f"{fund_name} — {side} {int(strike):,} ({exp_iso})"
 
                 contracts.append(
                     OptionContractQuote(
@@ -483,6 +551,43 @@ class IMEStreamManager:
                 )
 
         return contracts, dict(self.underlying_spots)
+
+    def get_coverage_report(self) -> Dict[str, Any]:
+        captured_by_ua: Counter = Counter()
+        dropped: List[Dict[str, str]] = []
+        missing_spot_underlyings: List[str] = []
+
+        for raw in list(self.option_records.values()):
+            base_desc = str(
+                raw.get("CallContractDescription")
+                or raw.get("PutContractDescription")
+                or ""
+            )
+            code = str(
+                raw.get("CallContractCode")
+                or raw.get("PutContractCode")
+                or raw.get("ContractCode")
+                or ""
+            )
+            classified = _classify_gold_option(raw, base_desc)
+            if not classified:
+                dropped.append({"code": code, "description": base_desc})
+            else:
+                _, ua = classified
+                captured_by_ua[ua] += 1
+                if ua not in self.underlying_spots and ua not in missing_spot_underlyings:
+                    missing_spot_underlyings.append(ua)
+
+        return {
+            "totalRawOptionPairs": len(self.option_records),
+            "capturedGoldPairs": sum(captured_by_ua.values()),
+            "droppedPairsCount": len(dropped),
+            "byUnderlyingPairs": dict(captured_by_ua.most_common()),
+            "exactFundNames": {ua: _get_exact_fund_name(ua) for ua in captured_by_ua},
+            "missingSpotUnderlyings": missing_spot_underlyings,
+            "preloadStatus": self.preload_status,
+            "droppedSamples": dropped[:20],
+        }
 
 
 ime_stream = IMEStreamManager()
