@@ -19,20 +19,69 @@ import {
 import { VolatilitySmileChart } from '@/components/VolatilitySmileChart';
 import { TermStructureChart } from '@/components/TermStructureChart';
 import { PayoffChart } from '@/components/PayoffChart';
+import {
+  computeGoldMacroDecomposition,
+  computeRiskNeutralDensity,
+  probAboveTarget,
+} from '@/lib/density';
+import { DensityChart } from '@/components/DensityChart';
+import { interpolateAkhzaYtm, YieldCurveResponse } from '@/lib/yieldCurve';
+import { YieldCurveChart } from '@/components/YieldCurveChart';
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+const DATA_MODE = process.env.NEXT_PUBLIC_DATA_MODE || 'live';
+const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH || '';
+const IS_SNAPSHOT = DATA_MODE === 'snapshot';
+const CHAIN_URL = IS_SNAPSHOT ? `${BASE_PATH}/data/chain.json` : `${API_BASE}/api/v1/chain`;
+const CURVE_URL = IS_SNAPSHOT
+  ? `${BASE_PATH}/data/yield-curve.json`
+  : `${API_BASE}/api/v1/yield-curve`;
+
+const formatTehranTime = (iso?: string | null) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('en-GB', {
+    timeZone: 'Asia/Tehran',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+};
 
 const fmt = (n: number | null | undefined, digits = 0) =>
   n == null || Number.isNaN(n)
     ? '—'
     : n.toLocaleString('en-US', { maximumFractionDigits: digits });
 
+const FUND_FULL_NAMES: Record<string, string> = {
+  TALA: 'Lotus Parsian Gold ETF',
+  KAHROBA: 'Kahroba Gold ETF (Charisma)',
+  DERAKHSHAN: 'Derakhshan Aban Gold ETF',
+  ZARGAR: 'Zargar Karamad Gold ETF',
+  JAVAHER: 'Javaher Denay Zagros Gold ETF',
+  GOLD_BAR: 'IME Gold Bar Deposit Certificate (+995)',
+  GOLD_COIN: 'IME Gold Coin Deposit Certificate',
+  ZAR: 'Zarafshan Omid Iranian Gold ETF',
+  AYAR: 'Ayar Mofid Gold ETF',
+  MESGHAL: 'Mesghal Agah Gold ETF',
+  GANJ: 'Ganj Kardan Gold ETF',
+  GOHAR: 'Gohar Kian Gold ETF',
+};
+
+const getFundFullName = (symbol: string): string => {
+  if (FUND_FULL_NAMES[symbol]) return FUND_FULL_NAMES[symbol];
+  if (symbol.startsWith('ETF_')) {
+    return `Unmapped IME Gold ETF (Prefix ${symbol.replace('ETF_', '')})`;
+  }
+  return symbol.replace('_', ' ');
+};
+
 export default function TradingTerminal() {
-  const [activeTab, setActiveTab] = useState<'CHAIN' | 'PARITY' | 'VOL' | 'STRATEGY'>('CHAIN');
+  const [activeTab, setActiveTab] = useState<'CHAIN' | 'PARITY' | 'VOL' | 'STRATEGY' | 'DENSITY' | 'CURVE'>('CHAIN');
   const [data, setData] = useState<ChainResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
-  const [refreshSec, setRefreshSec] = useState<number>(30);
+  const [refreshSec, setRefreshSec] = useState<number>(IS_SNAPSHOT ? 60 : 30);
   const [refreshTick, setRefreshTick] = useState<number>(0);
 
   // Strictly 2 categories under All Active Options: Gold Bar & Gold ETF
@@ -45,6 +94,8 @@ export default function TradingTerminal() {
 
   // Akhza & IME Fee Parameters
   const [akhzaEarPct, setAkhzaEarPct] = useState<number>(32);
+  const [yieldCurve, setYieldCurve] = useState<YieldCurveResponse | null>(null);
+  const [useLiveCurve, setUseLiveCurve] = useState<boolean>(true);
   const [optionFeePct, setOptionFeePct] = useState<number>(0.103);
   const [spotFeePct, setSpotFeePct] = useState<number>(0.12);
 
@@ -58,6 +109,7 @@ export default function TradingTerminal() {
   const [strategyLegs, setStrategyLegs] = useState<StrategyLeg[]>([]);
   const [marginAlphaPct, setMarginAlphaPct] = useState<number>(20);
   const [ivShockPct, setIvShockPct] = useState<number>(0);
+  const [targetPriceInput, setTargetPriceInput] = useState<string>('');
 
   // Inspectors
   const [selectedContract, setSelectedContract] = useState<OptionContractQuote | null>(null);
@@ -67,12 +119,37 @@ export default function TradingTerminal() {
 
   useEffect(() => {
     let active = true;
+    const loadCurve = async () => {
+      try {
+        const res = await fetch(IS_SNAPSHOT ? `${CURVE_URL}?t=${Date.now()}` : CURVE_URL, { cache: 'no-store' });
+        if (!res.ok) return;
+        const json: YieldCurveResponse = await res.json();
+        if (active) setYieldCurve(json);
+      } catch {
+        // Keep previous curve or fall back to manual input
+      }
+    };
+    loadCurve();
+    const id = setInterval(loadCurve, 60_000);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, [refreshTick]);
+
+  const effectiveRateForDte = (dte: number) =>
+    useLiveCurve && yieldCurve?.status === 'LIVE' && yieldCurve.points.length > 0
+      ? interpolateAkhzaYtm(yieldCurve, Math.max(dte, 1), akhzaEarPct)
+      : akhzaEarPct;
+
+  useEffect(() => {
+    let active = true;
     const load = async () => {
       if (inFlightRef.current) return;
       inFlightRef.current = true;
       const t0 = performance.now();
       try {
-        const res = await fetch(`${API_BASE}/api/v1/chain`, { cache: 'no-store' });
+        const res = await fetch(IS_SNAPSHOT ? `${CHAIN_URL}?t=${Date.now()}` : CHAIN_URL, { cache: 'no-store' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json: ChainResponse = await res.json();
         if (active) {
@@ -163,12 +240,15 @@ export default function TradingTerminal() {
       if (selectedExp !== 'ALL' && c.expirationDate !== selectedExp) continue;
 
       const key = `${c.underlyingSymbol}|${c.expirationDate}|${c.strike}`;
-      const existing = map.get(key) || {
-        underlying: c.underlyingSymbol,
-        exp: c.expirationDate,
-        dte: c.dteCalendar,
-        strike: c.strike,
-      };
+      let existing = map.get(key);
+      if (!existing) {
+        existing = {
+          underlying: c.underlyingSymbol,
+          exp: c.expirationDate,
+          dte: c.dteCalendar,
+          strike: c.strike,
+        };
+      }
       if (c.optionType === 'CALL') existing.call = c;
       else existing.put = c;
       map.set(key, existing);
@@ -198,12 +278,28 @@ export default function TradingTerminal() {
     const filtered = activeContracts.filter(
       (c) => matchesCategory(c) && (selectedExp === 'ALL' || c.expirationDate === selectedExp)
     );
-    return scanPutCallParity(filtered, data.underlyingSpots, nowMs, {
-      akhzaEarPct,
-      optionFeePct,
-      spotFeePct,
-      maxSpreadPct,
-      strictLiquidOnly: strictFilter,
+    const byExp = new Map<string, OptionContractQuote[]>();
+    for (const c of filtered) {
+      const list = byExp.get(c.expirationDate) || [];
+      list.push(c);
+      byExp.set(c.expirationDate, list);
+    }
+    const merged: ParityOpportunity[] = [];
+    for (const list of byExp.values()) {
+      const expDte = Math.max(...list.map((c) => c.dteCalendar || 1), 1);
+      merged.push(
+        ...scanPutCallParity(list, data.underlyingSpots, nowMs, {
+          akhzaEarPct: effectiveRateForDte(expDte),
+          optionFeePct,
+          spotFeePct,
+          maxSpreadPct,
+          strictLiquidOnly: strictFilter,
+        })
+      );
+    }
+    return merged.sort((a, b) => {
+      if (a.quoteMode !== b.quoteMode) return a.quoteMode === 'LIVE' ? -1 : 1;
+      return (b.convSpreadBps ?? -99999) - (a.convSpreadBps ?? -99999);
     });
   }, [
     data,
@@ -212,6 +308,8 @@ export default function TradingTerminal() {
     selectedExp,
     nowMs,
     akhzaEarPct,
+    useLiveCurve,
+    yieldCurve,
     optionFeePct,
     spotFeePct,
     maxSpreadPct,
@@ -311,7 +409,7 @@ export default function TradingTerminal() {
     return evaluateStrategy(
       strategyLegs,
       stratSpot,
-      akhzaEarPct,
+      effectiveRateForDte(stratPool[0]?.dteCalendar ?? 60),
       optionFeePct,
       spotFeePct,
       marginAlphaPct,
@@ -325,7 +423,33 @@ export default function TradingTerminal() {
     spotFeePct,
     marginAlphaPct,
     ivShockPct,
+    useLiveCurve,
+    yieldCurve,
   ]);
+
+  // Step 5: Breeden-Litzenberger Density & Gold/FX Macro Decomposition
+  const rndResult = useMemo(() => {
+    if (!activeSlice) return null;
+    return computeRiskNeutralDensity(activeSlice, effectiveRateForDte(activeSlice.dte));
+  }, [activeSlice, akhzaEarPct, useLiveCurve, yieldCurve]);
+
+  const parsedTarget = useMemo(() => {
+    const n = Number(targetPriceInput.replace(/,/g, '').trim());
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }, [targetPriceInput]);
+
+  const targetProbPct = useMemo(() => {
+    if (!rndResult || !parsedTarget) return null;
+    return probAboveTarget(rndResult.points, parsedTarget);
+  }, [rndResult, parsedTarget]);
+
+  const macroDecomp = useMemo(() => {
+    return computeGoldMacroDecomposition(
+      data?.underlyingSpots ?? {},
+      data?.macro.xauUsd ?? null,
+      data?.macro.usdIrr ?? null
+    );
+  }, [data]);
 
   const applyPreset = (preset: PresetId) => {
     if (!effectiveStratUa || stratSpot <= 0) return;
@@ -408,10 +532,10 @@ export default function TradingTerminal() {
       data.underlyingSpots[selectedContract.underlyingSymbol] ?? selectedContract.strike,
       selectedContract.strike,
       Math.max(selectedContract.dteCalendar, 1),
-      akhzaEarPct,
+      effectiveRateForDte(selectedContract.dteCalendar),
       impliedForwardMap[expKey]
     );
-  }, [selectedContract, activeMetrics, data, akhzaEarPct, impliedForwardMap]);
+  }, [selectedContract, activeMetrics, data, akhzaEarPct, useLiveCurve, yieldCurve, impliedForwardMap]);
 
   const arbCount = parityRows.filter((r) => r.signal !== 'FAIR').length;
 
@@ -489,6 +613,37 @@ export default function TradingTerminal() {
                 </span>
               )}
             </button>
+            <button
+              onClick={() => {
+                setActiveTab('DENSITY');
+                setSelectedContract(null);
+                setSelectedParity(null);
+              }}
+              className={`px-3 py-1 rounded-md font-medium transition ${
+                activeTab === 'DENSITY'
+                  ? 'bg-zinc-700/80 text-white'
+                  : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              Density &amp; Macro
+            </button>
+            <button
+              onClick={() => {
+                setActiveTab('CURVE');
+                setSelectedContract(null);
+                setSelectedParity(null);
+              }}
+              className={`px-3 py-1 rounded-md font-medium transition flex items-center gap-1.5 ${
+                activeTab === 'CURVE'
+                  ? 'bg-zinc-700/80 text-white'
+                  : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              Yield Curve
+              {yieldCurve?.status === 'LIVE' && (
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 inline-block" />
+              )}
+            </button>
           </div>
 
           <span
@@ -506,6 +661,10 @@ export default function TradingTerminal() {
                 : 'OFFLINE'
               : refreshSec === 0
                 ? 'MANUAL'
+                : IS_SNAPSHOT
+                ? data?.ingestedAt
+                  ? `SNAPSHOT · ${formatTehranTime(data.ingestedAt)} IRST`
+                  : 'WAITING FOR SNAPSHOT'
                 : `LIVE · ${latencyMs != null ? `${latencyMs}ms` : '...'}`}
           </span>
 
@@ -654,8 +813,24 @@ export default function TradingTerminal() {
             <p className="text-[10px] uppercase tracking-wider text-zinc-500">
               Akhza &amp; IME Parameters
             </p>
+            <label className="flex items-center gap-2 text-zinc-300 cursor-pointer text-[11px]">
+              <input
+                type="checkbox"
+                checked={useLiveCurve}
+                onChange={(e) => setUseLiveCurve(e.target.checked)}
+                className="rounded accent-emerald-400"
+              />
+              <span>
+                Auto-match live Akhza{' '}
+                {yieldCurve?.status === 'LIVE' ? (
+                  <span className="text-emerald-400">({yieldCurve.points.length})</span>
+                ) : (
+                  <span className="text-zinc-500">(offline)</span>
+                )}
+              </span>
+            </label>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-zinc-400">Akhza YTM (%)</span>
+              <span className="text-zinc-400">Fallback YTM (%)</span>
               <input
                 type="number"
                 step={0.5}
@@ -706,14 +881,23 @@ export default function TradingTerminal() {
                   Waiting for Real IME Feed
                 </h2>
                 <p className="text-xs text-zinc-400 leading-relaxed">
-                  Could not reach <code className="text-amber-300">{API_BASE}</code> ({error}).
-                  Start your local FastAPI ingestor to stream live IME quotes.
+                  {IS_SNAPSHOT ? (
+                    <>
+                      No snapshot published yet at <code className="text-amber-300">{CHAIN_URL}</code>.
+                      Run <code className="text-zinc-200">publish_snapshot.py</code> on your Mac to publish real IME data.
+                    </>
+                  ) : (
+                    <>
+                      Could not reach <code className="text-amber-300">{API_BASE}</code> ({error}).
+                      Start your local FastAPI ingestor to stream live IME quotes.
+                    </>
+                  )}
                 </p>
               </div>
             </div>
           ) : (
             <>
-              {activeTab !== 'STRATEGY' && (
+              {activeTab !== 'STRATEGY' && activeTab !== 'DENSITY' && activeTab !== 'CURVE' && (
                 <>
                   {/* Summary Strip */}
                   <div className="mb-3 px-4 py-2.5 rounded-xl border border-white/10 bg-[#12161E] flex flex-wrap items-center justify-between gap-4 text-xs">
@@ -1503,6 +1687,329 @@ export default function TradingTerminal() {
                   </div>
                 </div>
               )}
+
+              {/* Step 5: Breeden-Litzenberger Density & Iranian Gold/FX Macro Lab */}
+              {activeTab === 'DENSITY' && (
+                <div className="space-y-4">
+                  {/* Part A: Breeden-Litzenberger Risk-Neutral Density */}
+                  <div className="rounded-xl border border-white/10 bg-[#12161E] p-4 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-sm font-semibold text-white">
+                          Risk-Neutral Probability Density (Breeden–Litzenberger)
+                        </h2>
+                        <p className="text-[11px] text-zinc-400 mt-0.5">
+                          Market-implied terminal price distribution extracted from the Black-76 Volatility Smile
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        {volSlices.length > 0 && activeSlice && (
+                          <select
+                            value={`${activeSlice.underlying}|${activeSlice.expirationDate}`}
+                            onChange={(e) => setActiveSliceId(e.target.value)}
+                            className="px-2.5 py-1.5 rounded-lg bg-black/50 border border-white/10 text-zinc-200"
+                          >
+                            {volSlices.map((s) => (
+                              <option
+                                key={`${s.underlying}|${s.expirationDate}`}
+                                value={`${s.underlying}|${s.expirationDate}`}
+                              >
+                                {s.underlying.replace('_', ' ')} · {s.expirationDate} ({s.dte}d)
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
+                        <div className="flex items-center gap-1.5 bg-black/40 border border-white/10 rounded-lg px-2.5 py-1">
+                          <span className="text-zinc-400 text-[11px]">Target IRR:</span>
+                          <input
+                            type="text"
+                            placeholder={rndResult ? String(Math.round(rndResult.spot * 1.1)) : 'Target'}
+                            value={targetPriceInput}
+                            onChange={(e) => setTargetPriceInput(e.target.value)}
+                            className="w-24 bg-transparent text-right tabular-nums text-white outline-none text-xs"
+                          />
+                          {targetProbPct != null && (
+                            <span className="text-rose-400 font-semibold tabular-nums ml-1">
+                              P&gt;T: {targetProbPct.toFixed(1)}%
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {rndResult ? (
+                      <>
+                        <DensityChart rnd={rndResult} targetPrice={parsedTarget} />
+
+                        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs tabular-nums pt-2">
+                          <div className="p-3 rounded-lg bg-black/30 border border-white/5">
+                            <div className="text-[10px] uppercase text-zinc-500">
+                              Most Likely (Mode) / Mean
+                            </div>
+                            <div className="text-sm font-semibold text-emerald-400 mt-1">
+                              {fmt(rndResult.mode)} IRR
+                            </div>
+                            <div className="text-[10px] text-zinc-400 mt-0.5">
+                              Mean (Fwd): {fmt(rndResult.mean)}
+                            </div>
+                          </div>
+
+                          <div className="p-3 rounded-lg bg-black/30 border border-white/5">
+                            <div className="text-[10px] uppercase text-zinc-500">
+                              68% &amp; 90% Implied Ranges
+                            </div>
+                            <div className="text-[11px] font-medium text-amber-300 mt-1">
+                              68%: {fmt(rndResult.p16)} – {fmt(rndResult.p84)}
+                            </div>
+                            <div className="text-[10px] text-zinc-400 mt-0.5">
+                              90%: {fmt(rndResult.p10)} – {fmt(rndResult.p90)}
+                            </div>
+                          </div>
+
+                          <div className="p-3 rounded-lg bg-black/30 border border-white/5">
+                            <div className="text-[10px] uppercase text-zinc-500">
+                              Directional &amp; Tail Probabilities
+                            </div>
+                            <div className="text-[11px] text-zinc-200 mt-1">
+                              P(&gt; Spot):{' '}
+                              <strong className="text-emerald-400">
+                                {rndResult.probAboveSpotPct.toFixed(1)}%
+                              </strong>
+                            </div>
+                            <div className="text-[10px] text-zinc-400 mt-0.5">
+                              P(+10%): {rndResult.probUp10Pct.toFixed(1)}% · P(-10%):{' '}
+                              {rndResult.probDown10Pct.toFixed(1)}%
+                            </div>
+                          </div>
+
+                          <div className="p-3 rounded-lg bg-black/30 border border-white/5">
+                            <div className="text-[10px] uppercase text-zinc-500">
+                              Distribution Shape
+                            </div>
+                            <div className="text-[11px] text-zinc-200 mt-1">
+                              Skewness:{' '}
+                              <strong
+                                className={
+                                  rndResult.skewness > 0 ? 'text-emerald-400' : 'text-rose-400'
+                                }
+                              >
+                                {rndResult.skewness >= 0 ? '+' : ''}
+                                {rndResult.skewness.toFixed(2)}
+                              </strong>
+                            </div>
+                            <div className="text-[10px] text-zinc-400 mt-0.5">
+                              Excess Kurtosis: {rndResult.excessKurtosis.toFixed(2)}
+                            </div>
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="p-8 text-center text-xs text-zinc-400">
+                        No active volatility slice available to compute Risk-Neutral Density.
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Part B: Iranian Gold Coin Bubble & USD/IRR Decomposition */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+                    <div className="rounded-xl border border-white/10 bg-[#12161E] p-4 space-y-3 tabular-nums">
+                      <div>
+                        <h3 className="text-sm font-semibold text-white">
+                          Gold &amp; USD/IRR Implied Decomposition
+                        </h3>
+                        <p className="text-[11px] text-zinc-400 mt-0.5">
+                          Live separation of Global Gold (XAU/USD), FX (USD/IRR), and Domestic Bubble
+                        </p>
+                      </div>
+
+                      <div className="space-y-2 pt-1">
+                        <div className="flex justify-between py-1.5 border-b border-white/5">
+                          <span className="text-zinc-400">Global Gold Spot (XAU/USD)</span>
+                          <span className="font-semibold text-amber-300">
+                            ${fmt(macroDecomp.xauUsd, 2)} / oz
+                          </span>
+                        </div>
+                        <div className="flex justify-between py-1.5 border-b border-white/5">
+                          <span className="text-zinc-400">Free-Market Dollar (USD/IRR)</span>
+                          <span className="font-semibold text-white">
+                            {fmt(macroDecomp.usdIrr)} IRR
+                          </span>
+                        </div>
+                        <div className="flex justify-between py-1.5 border-b border-white/5">
+                          <span className="text-zinc-400">Gold Coin Market vs Intrinsic</span>
+                          <span>
+                            <strong className="text-white">{fmt(macroDecomp.coinSpot)}</strong>{' '}
+                            <span className="text-zinc-500">vs</span>{' '}
+                            <span className="text-zinc-300">{fmt(macroDecomp.coinIntrinsicIrr)}</span>
+                          </span>
+                        </div>
+                        <div className="flex justify-between py-1.5 border-b border-white/5">
+                          <span className="text-zinc-400">Coin Bubble Premium</span>
+                          <span
+                            className={`font-semibold ${
+                              macroDecomp.coinBubblePct != null && macroDecomp.coinBubblePct > 15
+                                ? 'text-amber-400'
+                                : 'text-emerald-400'
+                            }`}
+                          >
+                            {macroDecomp.coinBubblePct != null
+                              ? `${macroDecomp.coinBubblePct.toFixed(2)}% (${fmt(macroDecomp.coinBubbleIrr)} IRR)`
+                              : '—'}
+                          </span>
+                        </div>
+                        <div className="flex justify-between py-1.5 border-b border-white/5">
+                          <span className="text-zinc-400">Implied USD/IRR in Gold Coin</span>
+                          <span className="font-medium text-sky-300">
+                            {fmt(macroDecomp.impliedUsdInCoin)} IRR
+                          </span>
+                        </div>
+                        <div className="flex justify-between py-1.5">
+                          <span className="text-zinc-400">
+                            Implied USD/IRR in Gold Bar ({macroDecomp.barUnitLabel})
+                          </span>
+                          <span className="font-medium text-sky-300">
+                            {fmt(macroDecomp.impliedUsdInBar)} IRR
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 2D XAU/USD x USD/IRR Shock Matrix */}
+                    <div className="rounded-xl border border-white/10 bg-[#12161E] p-4 space-y-3 tabular-nums">
+                      <div>
+                        <h3 className="text-sm font-semibold text-white">
+                          XAU/USD × USD/IRR Fair-Value Shock Matrix
+                        </h3>
+                        <p className="text-[11px] text-zinc-400 mt-0.5">
+                          Net IRR gold move (%) under combined global gold and FX shocks
+                        </p>
+                      </div>
+
+                      <table className="w-full text-[11px] border-collapse">
+                        <thead>
+                          <tr className="text-zinc-400 border-b border-white/10">
+                            <th className="py-2 px-2 text-left">USD/IRR \ XAU</th>
+                            {[-10, -5, 0, 5, 10].map((xauShock) => (
+                              <th key={xauShock} className="py-2 px-2 text-right">
+                                {xauShock >= 0 ? `+${xauShock}%` : `${xauShock}%`}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/5">
+                          {[-10, -5, 0, 5, 10].map((fxShock) => (
+                            <tr key={fxShock}>
+                              <td className="py-2 px-2 font-medium text-zinc-300">
+                                {fxShock >= 0 ? `+${fxShock}%` : `${fxShock}%`}
+                              </td>
+                              {[-10, -5, 0, 5, 10].map((xauShock) => {
+                                const netPct =
+                                  ((1 + fxShock / 100) * (1 + xauShock / 100) - 1) * 100;
+                                return (
+                                  <td
+                                    key={xauShock}
+                                    className={`py-2 px-2 text-right font-medium ${
+                                      netPct > 0.1
+                                        ? 'text-emerald-400'
+                                        : netPct < -0.1
+                                          ? 'text-rose-400'
+                                          : 'text-zinc-400'
+                                    }`}
+                                  >
+                                    {netPct >= 0 ? `+${netPct.toFixed(1)}%` : `${netPct.toFixed(1)}%`}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              )}
+              {/* Step 6: Live Akhza Treasury Yield Curve */}
+              {activeTab === 'CURVE' && (
+                <div className="space-y-4">
+                  <div className="rounded-xl border border-white/10 bg-[#12161E] p-4 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="text-sm font-semibold text-white">
+                          Live Akhza Treasury Yield Curve (TSETMC)
+                        </h2>
+                        <p className="text-[11px] text-zinc-400 mt-0.5 tabular-nums">
+                          Status:{' '}
+                          <strong
+                            className={
+                              yieldCurve?.status === 'LIVE'
+                                ? 'text-emerald-400'
+                                : 'text-amber-300'
+                            }
+                          >
+                            {yieldCurve?.status ?? 'LOADING'}
+                          </strong>
+                          {yieldCurve?.benchmarkYtmPct != null && (
+                            <>
+                              {' '}· Mid-Curve Benchmark:{' '}
+                              <strong className="text-emerald-300">
+                                {yieldCurve.benchmarkYtmPct.toFixed(2)}% EAR
+                              </strong>
+                            </>
+                          )}
+                          {yieldCurve?.error && (
+                            <span className="text-zinc-500 ml-2">({yieldCurve.error})</span>
+                          )}
+                        </p>
+                      </div>
+                      <span className="text-[11px] text-zinc-500 tabular-nums">
+                        Face Value: 1,000,000 IRR · Auto-interpolated per option DTE
+                      </span>
+                    </div>
+
+                    <YieldCurveChart points={yieldCurve?.points ?? []} />
+                  </div>
+
+                  <div className="rounded-xl border border-white/10 bg-[#12161E] overflow-hidden">
+                    <div className="px-4 py-2.5 border-b border-white/10 bg-white/[0.02] text-xs font-medium text-zinc-300">
+                      Active Akhza Bills ({yieldCurve?.points.length ?? 0})
+                    </div>
+                    {!yieldCurve || yieldCurve.points.length === 0 ? (
+                      <div className="p-8 text-center text-xs text-zinc-400">
+                        No live Akhza bills loaded yet. Manual Fallback YTM ({akhzaEarPct}%) is currently used across pricing tabs.
+                      </div>
+                    ) : (
+                      <table className="w-full text-xs tabular-nums border-collapse">
+                        <thead className="bg-white/[0.03] text-zinc-400 border-b border-white/10">
+                          <tr>
+                            <th className="py-2.5 px-3 text-left">TSETMC InsCode</th>
+                            <th className="py-2.5 px-3 text-left">Maturity Date</th>
+                            <th className="py-2.5 px-3 text-right">DTE</th>
+                            <th className="py-2.5 px-3 text-right">Price (IRR)</th>
+                            <th className="py-2.5 px-3 text-right">Source</th>
+                            <th className="py-2.5 px-3 text-right">YTM (EAR)</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/5">
+                          {yieldCurve.points.map((pt) => (
+                            <tr key={pt.insCode} className="hover:bg-white/[0.03]">
+                              <td className="py-2 px-3 font-mono text-white">{pt.insCode}</td>
+                              <td className="py-2 px-3 text-zinc-300">{pt.maturityDate}</td>
+                              <td className="py-2 px-3 text-right">{pt.dte}d</td>
+                              <td className="py-2 px-3 text-right">{fmt(pt.price)}</td>
+                              <td className="py-2 px-3 text-right text-zinc-400">{pt.priceSource}</td>
+                              <td className="py-2 px-3 text-right font-semibold text-emerald-400">
+                                {pt.ytmEarPct.toFixed(2)}%
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                </div>
+              )}
             </>
           )}
         </main>
@@ -1512,10 +2019,12 @@ export default function TradingTerminal() {
           <aside className="w-80 border-l border-white/10 bg-[#141820] p-4 text-xs flex flex-col gap-4 overflow-y-auto">
             <div className="flex items-start justify-between">
               <div>
-                <h3 className="text-sm font-semibold text-white">
+                <h3 className="text-sm font-semibold font-mono text-white">
                   {selectedContract.symbol}
                 </h3>
-                <p className="text-zinc-400 mt-0.5">{selectedContract.name}</p>
+                <p className="text-zinc-400 mt-0.5">
+                  {selectedContract.optionType} · Strike {fmt(selectedContract.strike)} IRR · {selectedContract.expirationDate}
+                </p>
               </div>
               <button
                 onClick={() => setSelectedContract(null)}
@@ -1523,6 +2032,19 @@ export default function TradingTerminal() {
               >
                 ✕
               </button>
+            </div>
+
+            <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/25">
+              <div className="text-[10px] uppercase tracking-wider text-amber-300/80 font-semibold">
+                Underlying Fund
+              </div>
+              <div className="text-xs font-semibold text-white mt-0.5">
+                {getFundFullName(selectedContract.underlyingSymbol)}
+              </div>
+              <div className="text-[10px] text-zinc-400 mt-0.5 tabular-nums flex items-center justify-between">
+                <span>Ticker: {selectedContract.underlyingSymbol.replace('_', ' ')}</span>
+                <span>Spot: {fmt(data?.underlyingSpots[selectedContract.underlyingSymbol])} IRR</span>
+              </div>
             </div>
 
             {/* Quick Send to Step 4 Strategy Builder */}
@@ -1626,6 +2148,19 @@ export default function TradingTerminal() {
               >
                 ✕
               </button>
+            </div>
+
+            <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/25">
+              <div className="text-[10px] uppercase tracking-wider text-amber-300/80 font-semibold">
+                Underlying Fund
+              </div>
+              <div className="text-xs font-semibold text-white mt-0.5">
+                {getFundFullName(selectedParity.underlying)}
+              </div>
+              <div className="text-[10px] text-zinc-400 mt-0.5 tabular-nums flex items-center justify-between">
+                <span>Ticker: {selectedParity.underlying.replace('_', ' ')}</span>
+                <span>Spot: {fmt(selectedParity.spot)} IRR</span>
+              </div>
             </div>
 
             <div className="p-3 rounded-xl bg-black/30 border border-white/10 space-y-2 tabular-nums">
