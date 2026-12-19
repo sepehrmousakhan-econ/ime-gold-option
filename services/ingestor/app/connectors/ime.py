@@ -9,48 +9,97 @@ import httpx
 from app.schemas import OptionContractQuote, OrderBookLevel
 
 SIGNALR_BASE = "https://cdn.ime.co.ir/realTimeServer"
+SNAPSHOT_URL = "https://cdn.ime.co.ir/getFinancialMarketData"
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-    "Accept": "text/event-stream",
     "Referer": "https://cdn.ime.co.ir/",
 }
 
-# Map Persian fund keywords in IME option descriptions to their IME Sandoq symbols
-ETF_DESC_TO_SYMBOL = {
-    "پارسیان": "طلا",
-    "عیار": "عیار",
-    "مفید": "عیار",
-    "کهربا": "کهربا",
-    "آگاه": "مثقال",
-    "مثقال": "مثقال",
-    "کاردان": "گنج",
-    "گنج": "گنج",
-    "کیان": "گوهر",
-    "گوهر": "گوهر",
-    "تابان": "تابش",
-    "تابش": "تابش",
-    "امید ثروت": "زر",
-    "آسمان": "آلتون",
-    "آلتون": "آلتون",
-    "نهایت نگر": "ناب",
-    "ناب": "ناب",
-    "آشنا": "زرفام",
-    "زرفام": "زرفام",
-    "دنای زاگرس": "جواهر",
-    "جواهر": "جواهر",
-    "کهکشان فیروزه": "آتش",
-    "آتش": "آتش",
-    "ویستا": "زروان",
-    "زروان": "زروان",
-    "درنا": "درنا",
-    "صبا": "نفیس",
-    "نفیس": "نفیس",
-    "پاداش": "گلدا",
-    "گلدا": "گلدا",
-    "فارابی": "جام طلا",
-    "ترنج": "رز ترنج",
-    "زمرد": "زمرد",
+# Canonical 100% English tickers for Iranian Gold ETFs
+# Maps Persian symbol/keywords -> clean English ticker
+ETF_FA_TO_EN = {
+    "طلا": "TALA",
+    "پارسیان": "TALA",
+    "لوتوس": "TALA",
+    "عیار": "AYAR",
+    "مفید": "AYAR",
+    "کهربا": "KAHROBA",
+    "کاریزما": "KAHROBA",
+    "مثقال": "MESGHAL",
+    "آگاه": "MESGHAL",
+    "گنج": "GANJ",
+    "کاردان": "GANJ",
+    "گوهر": "GOHAR",
+    "کیان": "GOHAR",
+    "تابش": "TABESH",
+    "تابان": "TABESH",
+    "زر": "ZAR",
+    "امید ثروت": "ZAR",
+    "آلتون": "ALTON",
+    "آسمان": "ALTON",
+    "ناب": "NAB",
+    "نهایت نگر": "NAB",
+    "زرفام": "ZARFAM",
+    "آشنا": "ZARFAM",
+    "جواهر": "JAVAHER",
+    "دنای زاگرس": "JAVAHER",
+    "آتش": "ATASH",
+    "فیروزه": "ATASH",
+    "زروان": "ZARVAN",
+    "ویستا": "ZARVAN",
+    "درنا": "DORNA",
+    "نفیس": "NAFIS",
+    "صبا": "NAFIS",
+    "گلدا": "GOLDA",
+    "پاداش": "GOLDA",
+    "جام": "JAAM",
+    "فارابی": "JAAM",
+    "رز": "ROZ",
+    "ترنج": "ROZ",
+    "زمرد": "ZOMOROD",
+    "قیراط": "GHIRAT",
+    "لیان": "LIAN",
+    "شمس": "SHAMS",
+    "یگانه": "YEGANEH",
+    "طلیعه": "TALIEH",
+    "زیتون": "ZEYTOON",
+    "آوا": "AVA_GOLD",
+    "دینار": "DINAR",
+    "سکه": "GOLD_COIN",
+    "شمش": "GOLD_BAR",
 }
+
+# Maps IME Option ContractCode prefixes -> (assetClass, English underlying)
+CODE_PREFIX_MAP: Dict[str, Tuple[str, str]] = {
+    "GC": ("COIN", "GOLD_COIN"),
+    "CO": ("COIN", "GOLD_COIN"),
+    "GB": ("COIN", "GOLD_BAR"),
+    "TL": ("ETF", "TALA"),
+    "AY": ("ETF", "AYAR"),
+    "KH": ("ETF", "KAHROBA"),
+    "MS": ("ETF", "MESGHAL"),
+    "GJ": ("ETF", "GANJ"),
+    "GH": ("ETF", "GOHAR"),
+    "TB": ("ETF", "TABESH"),
+    "ZR": ("ETF", "ZAR"),
+    "AL": ("ETF", "ALTON"),
+    "NB": ("ETF", "NAB"),
+    "ZF": ("ETF", "ZARFAM"),
+    "JV": ("ETF", "JAVAHER"),
+    "AT": ("ETF", "ATASH"),
+    "RN": ("ETF", "ZARVAN"),
+    "DR": ("ETF", "DORNA"),
+    "NF": ("ETF", "NAFIS"),
+    "GD": ("ETF", "GOLDA"),
+    "ZM": ("ETF", "ZOMOROD"),
+    "JM": ("ETF", "JAAM"),
+    "RZ": ("ETF", "ROZ"),
+}
+
+NON_GOLD_KEYWORDS = (
+    "نقره", "زعفران", "پسته", "مس", "فولاد", "میلگرد",
+    "سرب", "قیر", "سیمان", "ذرت", "گندم", "نفت", "پترو", "خودرو",
+)
 
 PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
@@ -65,8 +114,12 @@ def _norm_fa(text: str) -> str:
     )
 
 
+def _ascii_only(text: str, fallback: str = "UNKNOWN") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_\-./ ]+", "", text).strip()
+    return cleaned if cleaned else fallback
+
+
 def jalali_to_gregorian(jy: int, jm: int, jd: int) -> date:
-    """Zero-dependency exact Jalali -> Gregorian converter for DTE calculation."""
     jy += 1595
     days = -355668 + (365 * jy) + ((jy // 33) * 8) + (((jy % 33) + 3) // 4) + jd
     if jm < 7:
@@ -87,8 +140,21 @@ def jalali_to_gregorian(jy: int, jm: int, jd: int) -> date:
         gy += (days - 1) // 365
         days = (days - 1) % 365
     gd = days + 1
-    sal_a = [0, 31, 29 if ((gy % 4 == 0 and gy % 100 != 0) or (gy % 400 == 0)) else 28,
-             31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    sal_a = [
+        0,
+        31,
+        29 if ((gy % 4 == 0 and gy % 100 != 0) or (gy % 400 == 0)) else 28,
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ]
     gm = 1
     while gm <= 12 and gd > sal_a[gm]:
         gd -= sal_a[gm]
@@ -96,49 +162,79 @@ def jalali_to_gregorian(jy: int, jm: int, jd: int) -> date:
     return date(gy, gm, gd)
 
 
-def _dte_from_jalali(jdate: str) -> int:
+def _parse_expiry(jdate: str) -> Tuple[str, int]:
+    """Converts Jalali date (e.g. 1405/03/27) into Gregorian ISO string and calendar DTE."""
     try:
         parts = _norm_fa(jdate).split("/")
         if len(parts) != 3:
-            return 0
+            return ("TBD", 0)
         exp = jalali_to_gregorian(int(parts[0]), int(parts[1]), int(parts[2]))
-        return max(0, (exp - datetime.now(timezone.utc).date()).days)
+        dte = max(0, (exp - datetime.now(timezone.utc).date()).days)
+        return (exp.isoformat(), dte)
     except Exception:
-        return 0
+        return ("TBD", 0)
 
 
 def _extract_strike(raw: dict, desc: str) -> float:
     for k in ("StrikePrice", "CallStrikePrice", "PutStrikePrice", "ExercisePrice"):
         val = raw.get(k)
-        if val is not None and float(val) > 0:
-            return float(val)
-    # Fallback: parse "... با قیمت اعمال 170,000 ریال"
+        if val is not None:
+            try:
+                fval = float(val)
+                if fval > 0:
+                    return fval
+            except (TypeError, ValueError):
+                pass
     m = re.search(r"قیمت اعمال\s*([\d,]+)", _norm_fa(desc))
     if m:
         return float(m.group(1).replace(",", ""))
     return 0.0
 
 
-def _classify_gold_option(raw: dict, desc: str) -> Optional[Tuple[str, str]]:
-    """Returns (assetClass, underlyingSymbol) for Gold Coin/Bar/ETF options, else None."""
-    d = _norm_fa(desc)
-    code = str(raw.get("ContractCode") or raw.get("CallContractCode") or "").upper()
+def _map_etf_name_to_en(text: str) -> Optional[str]:
+    t = _norm_fa(text)
+    if any(bad in t for bad in NON_GOLD_KEYWORDS):
+        return None
+    for fa_kw, en_sym in ETF_FA_TO_EN.items():
+        if fa_kw in t:
+            return en_sym
+    return None
 
-    # Exclude silver/saffron/industrial contracts explicitly
-    if any(bad in d for bad in ("نقره", "زعفران", "پسته", "مس", "فولاد", "میلگرد", "سرب", "قیر")):
+
+def _classify_gold_option(raw: dict, desc: str) -> Optional[Tuple[str, str]]:
+    d = _norm_fa(desc)
+    code = str(
+        raw.get("CallContractCode")
+        or raw.get("PutContractCode")
+        or raw.get("ContractCode")
+        or ""
+    ).upper()
+
+    if any(bad in d for bad in NON_GOLD_KEYWORDS):
         return None
 
-    if "سکه" in d or code.startswith(("GC", "CO")):
-        return ("COIN", "سکه طلا")
-    if "شمش طلا" in d or code.startswith("GB"):
-        return ("COIN", "شمش طلا")
+    # 1. Exact contract code prefix match (most reliable)
+    prefix2 = code[:2]
+    if prefix2 in CODE_PREFIX_MAP:
+        return CODE_PREFIX_MAP[prefix2]
 
+    # 2. Gold Coin / Gold Bar description match
+    if "سکه" in d:
+        return ("COIN", "GOLD_COIN")
+    if "شمش طلا" in d or "شمش" in d:
+        return ("COIN", "GOLD_BAR")
+
+    # 3. Gold ETF description match
+    for fa_kw, en_sym in ETF_FA_TO_EN.items():
+        if fa_kw in ("سکه", "شمش"):
+            continue
+        if fa_kw in d:
+            return ("ETF", en_sym)
+
+    # 4. Fallback for any newly listed Gold ETF option so it is never dropped
     if "طلا" in d or "صندوق" in d:
-        for kw, sym in ETF_DESC_TO_SYMBOL.items():
-            if kw in d:
-                return ("ETF", sym)
-        if "طلا" in d:
-            return ("ETF", "صندوق طلا")
+        tag = _ascii_only(prefix2, "GOLD")
+        return ("ETF", f"ETF_{tag}")
 
     return None
 
@@ -166,7 +262,8 @@ def _first_num(raw: dict, keys: List[str], default: float = 0.0) -> float:
 class IMEStreamManager:
     def __init__(self) -> None:
         self.underlying_spots: Dict[str, float] = {}
-        self.option_records: Dict[str, dict] = {}   # ContractCode -> latest raw IME dict
+        self.option_records: Dict[str, dict] = {}
+        self.preload_status: Dict[str, Any] = {}
         self.last_update_iso: Optional[str] = None
         self.connected: bool = False
         self.last_error: Optional[str] = None
@@ -187,23 +284,28 @@ class IMEStreamManager:
 
     def _handle_sandoq(self, rows: List[dict]) -> None:
         for r in rows:
-            sym = _norm_fa(str(r.get("Symbol") or ""))
-            price = _first_num(r, ["LastPrice", "FinalPrice", "DemandPrice1"])
-            if sym and price > 0:
-                self.underlying_spots[sym] = price
+            if not isinstance(r, dict):
+                continue
+            raw_sym = str(r.get("Symbol") or r.get("Name") or r.get("ContractDescription") or "")
+            en_sym = _map_etf_name_to_en(raw_sym)
+            price = _first_num(r, ["LastPrice", "FinalPrice", "DemandPrice1", "LastTradedPrice"])
+            if en_sym and price > 0:
+                self.underlying_spots[en_sym] = price
 
     def _handle_cdc(self, rows: List[dict]) -> None:
         for r in rows:
-            code = str(r.get("ContractCode") or "")
-            price = _first_num(r, ["LastTradedPrice", "LastSettlementPrice", "BidPrice1"])
+            if not isinstance(r, dict):
+                continue
+            code = str(r.get("ContractCode") or r.get("Symbol") or "")
+            desc = _norm_fa(str(r.get("ContractDescription") or r.get("Name") or ""))
+            price = _first_num(r, ["LastTradedPrice", "LastSettlementPrice", "FinalPrice", "BidPrice1"])
             if price <= 0:
                 continue
-            if code == "GoldCoin":
-                # IME quotes 1/1000 of a coin (ContractSize=1000); store full-coin IRR for clarity
+            if code == "GoldCoin" or "سکه" in desc:
                 csize = _first_num(r, ["ContractSize"], 1000.0)
-                self.underlying_spots["سکه طلا"] = price * csize if price < 50_000_000 else price
-            elif code == "GoldBar":
-                self.underlying_spots["شمش طلا"] = price
+                self.underlying_spots["GOLD_COIN"] = price * csize if price < 50_000_000 else price
+            elif code == "GoldBar" or "شمش طلا" in desc:
+                self.underlying_spots["GOLD_BAR"] = price
 
     def _handle_options(self, items: Any) -> None:
         rows = items if isinstance(items, list) else [items]
@@ -211,7 +313,12 @@ class IMEStreamManager:
         for r in rows:
             if not isinstance(r, dict):
                 continue
-            key = str(r.get("ContractCode") or r.get("CallContractCode") or r.get("PutContractCode") or "")
+            key = str(
+                r.get("ContractCode")
+                or r.get("CallContractCode")
+                or r.get("PutContractCode")
+                or ""
+            )
             if not key:
                 continue
             if self.raw_option_sample is None:
@@ -234,11 +341,46 @@ class IMEStreamManager:
             elif method in ("updateOptionMarketsInfo", "updateOptionSingle"):
                 self._handle_options(payload)
 
+    async def _preload_snapshots(self, client: httpx.AsyncClient) -> None:
+        # Probe IME snapshot endpoints (sandoq = Gold ETFs, gavahi = Gold Coin/Bar CDs, option variants = Options)
+        targets = [
+            ("sandoq", self._handle_sandoq),
+            ("gavahi", self._handle_cdc),
+            ("option", self._handle_options),
+            ("options", self._handle_options),
+            ("ekhtiar", self._handle_options),
+            ("option_sandoq", self._handle_options),
+            ("option_gavahi", self._handle_options),
+        ]
+        for param, handler in targets:
+            try:
+                r = await client.get(SNAPSHOT_URL, params={"param": param}, timeout=12.0)
+                if r.status_code != 200:
+                    self.preload_status[param] = f"HTTP {r.status_code}"
+                    continue
+                payload = r.json()
+                if isinstance(payload, str):
+                    payload = json.loads(payload)
+                if isinstance(payload, dict):
+                    for v in payload.values():
+                        if isinstance(v, list):
+                            payload = v
+                            break
+                if isinstance(payload, list) and len(payload) > 0:
+                    handler(payload)
+                    self.preload_status[param] = len(payload)
+                else:
+                    self.preload_status[param] = 0
+            except Exception as e:
+                self.preload_status[param] = str(e)
+
     async def _run_forever(self) -> None:
         cd = json.dumps([{"name": "marketshub"}])
         while True:
             try:
                 async with httpx.AsyncClient(headers=HEADERS, timeout=None) as client:
+                    await self._preload_snapshots(client)
+
                     neg_resp = await client.get(
                         f"{SIGNALR_BASE}/negotiate",
                         params={"clientProtocol": "2.1", "connectionData": cd},
@@ -257,7 +399,9 @@ class IMEStreamManager:
                     self.connected = True
                     self.last_error = None
 
-                    async with client.stream("GET", connect_url) as resp:
+                    async with client.stream(
+                        "GET", connect_url, headers={**HEADERS, "Accept": "text/event-stream"}
+                    ) as resp:
                         resp.raise_for_status()
                         async for line in resp.aiter_lines():
                             if not line.startswith("data: "):
@@ -297,37 +441,43 @@ class IMEStreamManager:
                 code = raw.get(f"{prefix}ContractCode")
                 if not code:
                     continue
-                desc = str(raw.get(f"{prefix}ContractDescription") or base_desc)
+                clean_code = _ascii_only(str(code), f"{ua_symbol}_{side}")
                 exp_jalali = str(raw.get(f"{prefix}LastTradingPersianDate") or "")
-                dte = _dte_from_jalali(exp_jalali)
+                exp_iso, dte = _parse_expiry(exp_jalali)
                 csize = int(_first_num(raw, [f"{prefix}ContractSize"], 10))
 
-                last_p = _first_num(raw, [f"{prefix}LastTradedPrice", f"{prefix}LastPrice", f"{prefix}LastSettlementPrice"], 0.0)
+                last_p = _first_num(
+                    raw,
+                    [f"{prefix}LastTradedPrice", f"{prefix}LastPrice", f"{prefix}LastSettlementPrice"],
+                    0.0,
+                )
                 oi = int(_first_num(raw, [f"{prefix}OpenInterests", f"{prefix}OpenInterest", f"{prefix}TotalAsset"], 0))
                 vol = int(_first_num(raw, [f"{prefix}TradesVolume", f"{prefix}Volume"], 0))
 
                 bids = _extract_book(raw, prefix, "Bid")
                 asks = _extract_book(raw, prefix, "Ask")
 
+                en_name = f"{ua_symbol} {side} {int(strike):,} ({exp_iso})"
+
                 contracts.append(
                     OptionContractQuote(
-                        symbol=str(code),
-                        name=desc,
-                        insCode=str(raw.get(f"{prefix}ContractID") or code),
+                        symbol=clean_code,
+                        name=en_name,
+                        insCode=str(raw.get(f"{prefix}ContractID") or clean_code),
                         assetClass=asset_class,
                         optionType=side,
                         underlyingSymbol=ua_symbol,
                         underlyingInsCode="",
                         strike=strike,
                         contractSize=csize,
-                        expirationDate=exp_jalali,
+                        expirationDate=exp_iso,
                         dteCalendar=dte,
                         openInterest=oi,
                         dayVolume=vol,
                         lastPrice=last_p if last_p > 0 else None,
                         bids=bids,
                         asks=asks,
-                        exchangeTimestamp=str(raw.get(f"{prefix}LastUpdate") or raw.get("LastUpdate") or ingested_at),
+                        exchangeTimestamp=ingested_at,
                         ingestedAt=ingested_at,
                     )
                 )
